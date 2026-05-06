@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+logs/
+output/
+.DS_Store
+
+# Keep local credentials out of source control.
+*.env
