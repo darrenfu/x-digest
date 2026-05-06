@@ -24,6 +24,8 @@ Expected result: only candidate posts matching strict digest topics are read.
 
 Second-stage quality filter: after keyword search, include only posts with educational or informative value. Event teasers, conference promotion, "see you soon", "stay tuned", and announcement-only posts are excluded unless they contain concrete technical guidance or enough instructional detail.
 
+Self-improvement loop: scheduled runs load `prompts/topic-term-improvement.md`, extract conservative agent-harness topic terms from included posts, append accepted terms to `config/learned-topic-terms.md`, and include those terms in future X recent-search queries.
+
 ## Implementation Plan
 
 1. [x] Validate one-user recent search before changing the production collector.
@@ -71,6 +73,8 @@ Second-stage quality filter: after keyword search, include only posts with educa
 - [x] Launchd schedule remains daily at 5:00 AM America/Los_Angeles.
 - [x] Bi-day cadence is enforced by `--min-interval-hours 36`.
 - [x] Non-educative event/announcement posts are excluded after candidate retrieval.
+- [x] Filter reason counts are rendered in Collection Notes.
+- [x] Scheduled run uses a markdown prompt for conservative learned topic terms.
 
 ## Open Questions
 
@@ -137,3 +141,8 @@ Second-stage quality filter: after keyword search, include only posts with educa
   - Config path: `~/.config/x-digest/x-api.env`
   - Installed LaunchAgent replaced with `~/Library/LaunchAgents/com.darrenfu.x-digest.plist`.
   - Final local output test after rename/filter: 2 candidates, 1 included item, `@trq212` excluded, friendly matched-signal labels verified.
+- 2026-05-06: Added auditable filter reasons and topic-term learning prompt.
+  - Current 5-candidate run filtered 4 posts: 2 announcement/event teasers, 2 posts with no educational/informative signal.
+  - `scripts/run_daily_digest.sh` now passes `--topic-prompt prompts/topic-term-improvement.md`, `--learned-terms-file config/learned-topic-terms.md`, and `--learn-topic-terms`.
+  - Learned-term extraction is conservative and blocks generic single words like `skills`, `memory`, and `hooks`.
+  - Dry runs do not mutate learned-term files.

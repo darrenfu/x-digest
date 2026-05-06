@@ -36,6 +36,8 @@ DEFAULT_OUTPUT_DIR = Path(
 )
 DEFAULT_STATE_FILE = DEFAULT_OUTPUT_DIR / ".claude-code-x-digest-state.json"
 DEFAULT_ENV_FILE = Path.home() / ".config/x-digest/x-api.env"
+DEFAULT_LEARNED_TERMS_FILE = PROJECT_DIR / "config/learned-topic-terms.md"
+DEFAULT_TOPIC_PROMPT_FILE = PROJECT_DIR / "prompts/topic-term-improvement.md"
 
 API_BASE = "https://api.x.com/2"
 FALLBACK_API_BASE = "https://api.twitter.com/2"
@@ -235,30 +237,71 @@ def topic_query() -> str:
     return "(" + " OR ".join(TOPIC_TERMS) + ")"
 
 
-def build_search_query(handles: list[str]) -> str:
+def normalize_topic_term(term: str) -> str:
+    term = term.strip().strip('"').strip("'").lower()
+    term = re.sub(r"\s+", " ", term)
+    return term
+
+
+def format_query_term(term: str) -> str:
+    if re.search(r"\s", term) or "." in term or "-" in term:
+        return f'"{term}"'
+    return term
+
+
+def load_learned_topic_terms(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    terms: list[str] = []
+    for line in path.read_text().splitlines():
+        match = re.search(r"`([^`]+)`", line)
+        if not match:
+            continue
+        term = normalize_topic_term(match.group(1))
+        if term and term not in terms:
+            terms.append(term)
+    return terms
+
+
+def effective_topic_terms(learned_terms_file: Path | None = None) -> list[str]:
+    terms = [normalize_topic_term(term) for term in TOPIC_TERMS]
+    if learned_terms_file:
+        for term in load_learned_topic_terms(learned_terms_file):
+            if term not in terms:
+                terms.append(term)
+    return [format_query_term(term) for term in terms]
+
+
+def topic_query_for_terms(terms: list[str]) -> str:
+    return "(" + " OR ".join(terms) + ")"
+
+
+def build_search_query(handles: list[str], terms: list[str] | None = None) -> str:
+    terms = terms or effective_topic_terms()
     handle_clause = "(" + " OR ".join(f"from:{handle}" for handle in handles) + ")"
-    return f"{handle_clause} {topic_query()} -is:retweet -is:reply"
+    return f"{handle_clause} {topic_query_for_terms(terms)} -is:retweet -is:reply"
 
 
 def query_id_for(query: str) -> str:
     return hashlib.sha256(query.encode()).hexdigest()[:16]
 
 
-def plan_search_queries(accounts: list[SourceAccount]) -> list[SearchQuery]:
+def plan_search_queries(accounts: list[SourceAccount], terms: list[str] | None = None) -> list[SearchQuery]:
+    terms = terms or effective_topic_terms()
     queries: list[SearchQuery] = []
     current: list[str] = []
     for account in accounts:
         candidate = current + [account.handle]
-        if len(build_search_query(candidate)) <= RECENT_SEARCH_QUERY_LIMIT:
+        if len(build_search_query(candidate, terms)) <= RECENT_SEARCH_QUERY_LIMIT:
             current = candidate
             continue
         if not current:
             raise RuntimeError(f"Single handle query exceeds X search limit: @{account.handle}")
-        query = build_search_query(current)
+        query = build_search_query(current, terms)
         queries.append(SearchQuery(query_id=query_id_for(query), query=query, handles=current))
         current = [account.handle]
     if current:
-        query = build_search_query(current)
+        query = build_search_query(current, terms)
         queries.append(SearchQuery(query_id=query_id_for(query), query=query, handles=current))
     return queries
 
@@ -512,24 +555,24 @@ def educational_filter(text: str) -> tuple[bool, list[str]]:
     return True, positive[:3]
 
 
-def build_item(tweet: dict, user: dict, seen: set[str]) -> DigestItem | None:
+def build_item_with_reason(tweet: dict, user: dict, seen: set[str]) -> tuple[DigestItem | None, str | None]:
     tweet_id = tweet["id"]
     if tweet_id in seen:
-        return None
+        return None, "already seen in previous digest"
     if tweet.get("referenced_tweets"):
         # `exclude=retweets,replies` should already handle these, but keep this
         # guard to avoid quote/reply edge cases in API responses.
         ref_types = {ref.get("type") for ref in tweet["referenced_tweets"]}
         if "retweeted" in ref_types or "replied_to" in ref_types:
-            return None
+            return None, "retweet or reply"
 
     raw_text = get_full_text(tweet)
     section, score, matched = classify(raw_text)
     if not section:
-        return None
+        return None, "no strict topic signal"
     is_educational, educational_signals = educational_filter(raw_text)
     if not is_educational:
-        return None
+        return None, educational_signals[0] if educational_signals else "not educational/informative"
 
     metrics = tweet.get("public_metrics", {})
     score += min(10, int(metrics.get("like_count", 0)) // 50)
@@ -546,7 +589,12 @@ def build_item(tweet: dict, user: dict, seen: set[str]) -> DigestItem | None:
         metrics=metrics,
         score=score,
         matched_signals=[*matched, *educational_signals],
-    )
+    ), None
+
+
+def build_item(tweet: dict, user: dict, seen: set[str]) -> DigestItem | None:
+    item, _reason = build_item_with_reason(tweet, user, seen)
+    return item
 
 
 def section_for_top(item: DigestItem, top_threshold: int) -> str:
@@ -611,8 +659,19 @@ def render_markdown(
         lines.append(f"- Search query chunks: `{stats.get('query_count', 0)}`")
         lines.append(f"- Candidate posts returned by X: `{stats.get('candidate_post_count', 0)}`")
         lines.append(f"- Digest items included after dedupe/validation: `{stats.get('included_post_count', 0)}`")
+        lines.append(f"- Candidate posts filtered out: `{stats.get('filtered_post_count', 0)}`")
         estimated_cost = stats.get("estimated_post_read_cost_usd", 0.0)
         lines.append(f"- Estimated post-read cost at $0.005/post: `${estimated_cost:.4f}`")
+        reason_counts = stats.get("filtered_reason_counts", {})
+        if reason_counts:
+            lines.append("- Filter reasons:")
+            for reason, count in sorted(reason_counts.items(), key=lambda item: (-item[1], item[0])):
+                lines.append(f"  - {reason}: `{count}`")
+        learned_terms = stats.get("learned_topic_terms", [])
+        if learned_terms:
+            lines.append("- Learned topic terms appended for future runs:")
+            for term in learned_terms:
+                lines.append(f"  - `{term}`")
     lines.append("- Inclusion is strict: a post must match Claude Code, coding-agent, agent-skill, context-engineering, MCP, eval, harness, prompt/context, or tool-use signals.")
     if errors:
         lines.append("- Fetch issues:")
@@ -632,12 +691,79 @@ def write_digest(output_dir: Path, content: str, collection_time: dt.datetime) -
     return path
 
 
+def load_topic_prompt(path: Path | None) -> str:
+    if not path or not path.exists():
+        return ""
+    return path.read_text()
+
+
+def extract_candidate_topic_terms(texts: list[str], prompt: str = "") -> list[str]:
+    terms: list[str] = []
+    prompt_examples = re.findall(r"`([a-z][a-z0-9 ._-]{2,40})`", prompt.lower())
+    patterns = [
+        r"\bcontext pointers?\b",
+        r"\bcontext windows?\b",
+        r"\bcontext management\b",
+        r"\bcodebase navigation\b",
+        r"\bagent harness(?:es)?\b",
+        r"\beval harness(?:es)?\b",
+        r"\bprompt harness(?:es)?\b",
+        r"\btool calling\b",
+        r"\btool use\b",
+        r"\bslash commands?\b",
+        r"\bhooks?\b",
+        r"\bmemory\b",
+        r"\bskills?\b",
+        r"\bskill\\.md\b",
+        r"\bagents\\.md\b",
+        r"\bmcp\b",
+        r"\bmodel context protocol\b",
+        r"\bsubagents?\b",
+    ]
+    for example in prompt_examples:
+        normalized = normalize_topic_term(example)
+        if normalized and normalized not in {"ai", "coding", "model", "claude", "agent", "context", "prompt"}:
+            patterns.append(r"\b" + re.escape(normalized) + r"\b")
+    for text in texts:
+        clean = clean_text(text).lower()
+        for pattern in patterns:
+            match = re.search(pattern, clean, re.I)
+            if not match:
+                continue
+            phrase = normalize_topic_term(match.group(0))
+            if phrase in {"skill", "skills", "memory", "hook", "hooks"}:
+                continue
+            if phrase not in terms:
+                terms.append(phrase)
+    return terms[:12]
+
+
+def append_learned_topic_terms(path: Path, terms: list[str], source: str, collection_time: dt.datetime) -> list[str]:
+    existing = set(load_learned_topic_terms(path))
+    existing.update(normalize_topic_term(term) for term in TOPIC_TERMS)
+    new_terms = [term for term in terms if normalize_topic_term(term) not in existing]
+    if not new_terms:
+        return []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        if path.stat().st_size == 0:
+            handle.write("# Learned Topic Terms\n\n")
+            handle.write("Conservative terms extracted from included/candidate posts. The collector reads this file on future runs.\n\n")
+        handle.write(f"\n## {iso_z(collection_time)}\n\n")
+        handle.write(f"Source: {source}\n\n")
+        for term in new_terms:
+            handle.write(f"- `{normalize_topic_term(term)}`\n")
+    return new_terms
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Collect delta X posts for a Claude Code digest.")
     parser.add_argument("--handles-file", type=Path, default=DEFAULT_HANDLES_FILE)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
+    parser.add_argument("--learned-terms-file", type=Path, default=DEFAULT_LEARNED_TERMS_FILE)
+    parser.add_argument("--topic-prompt", type=Path, default=DEFAULT_TOPIC_PROMPT_FILE)
     parser.add_argument(
         "--collection-mode",
         choices=("search", "timeline"),
@@ -649,6 +775,11 @@ def main() -> int:
         type=float,
         default=0,
         help="Skip collection if the last successful collection was less than this many hours ago.",
+    )
+    parser.add_argument(
+        "--learn-topic-terms",
+        action="store_true",
+        help="Append conservative agent-harness topic terms extracted from post contents for future runs.",
     )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -692,13 +823,17 @@ def main() -> int:
         "query_count": 0,
         "candidate_post_count": 0,
         "included_post_count": 0,
+        "filtered_post_count": 0,
+        "filtered_reason_counts": {},
+        "learned_topic_terms": [],
         "estimated_post_read_cost_usd": 0.0,
     }
     search_query_state = state.get("search_queries", {})
     updated_query_state = dict(search_query_state)
 
     if args.collection_mode == "search":
-        searches = plan_search_queries(accounts)
+        topic_terms = effective_topic_terms(args.learned_terms_file)
+        searches = plan_search_queries(accounts, topic_terms)
         stats["query_count"] = len(searches)
         for search in searches:
             try:
@@ -724,9 +859,12 @@ def main() -> int:
                     "username": tweet.get("author_id", "unknown"),
                     "name": tweet.get("author_id", "unknown"),
                 }
-                item = build_item(tweet, user, seen)
+                item, reason = build_item_with_reason(tweet, user, seen)
                 if item:
                     items.append(item)
+                else:
+                    reason = reason or "filtered"
+                    stats["filtered_reason_counts"][reason] = stats["filtered_reason_counts"].get(reason, 0) + 1
             updated_query_state[search.query_id] = {
                 "query": search.query,
                 "handles": search.handles,
@@ -754,13 +892,28 @@ def main() -> int:
                 continue
             stats["candidate_post_count"] += len(tweets)
             for tweet in tweets:
-                item = build_item(tweet, user, seen)
+                item, reason = build_item_with_reason(tweet, user, seen)
                 if item:
                     items.append(item)
+                else:
+                    reason = reason or "filtered"
+                    stats["filtered_reason_counts"][reason] = stats["filtered_reason_counts"].get(reason, 0) + 1
             time.sleep(0.2)
 
     stats["included_post_count"] = len(items)
+    stats["filtered_post_count"] = sum(stats["filtered_reason_counts"].values())
     stats["estimated_post_read_cost_usd"] = stats["candidate_post_count"] * POST_READ_COST_USD
+    learned_candidates: list[str] = []
+    if args.learn_topic_terms:
+        prompt = load_topic_prompt(args.topic_prompt)
+        learned_candidates = extract_candidate_topic_terms([item.text for item in items], prompt)
+        if not args.dry_run:
+            stats["learned_topic_terms"] = append_learned_topic_terms(
+                args.learned_terms_file,
+                learned_candidates,
+                source="included digest posts",
+                collection_time=now,
+            )
 
     content = render_markdown(items, start, end, errors, now, stats)
     if args.dry_run:

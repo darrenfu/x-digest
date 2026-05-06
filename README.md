@@ -6,6 +6,8 @@ The production collector uses X recent search with strict author/topic queries t
 
 The installed LaunchAgent checks daily at 5:00 AM, but the wrapper passes `--min-interval-hours 36`, so successful collection happens every other day rather than every day.
 
+Each scheduled run also uses `prompts/topic-term-improvement.md` to conservatively extract new agent-harness topic terms from included digest posts. Newly accepted terms are appended to `config/learned-topic-terms.md` and used by later runs.
+
 ## Credentials
 
 Create an X developer app and put its Bearer Token here:
@@ -59,6 +61,7 @@ That file mirrors the Google Drive source list at:
 It writes markdown digests into that Google Drive folder and stores delta state there in `.claude-code-x-digest-state.json`.
 
 Each digest includes candidate post count and estimated post-read cost at `$0.005/post`.
+It also includes how many candidate posts were filtered and the reason counts.
 
 ## Schedule
 
